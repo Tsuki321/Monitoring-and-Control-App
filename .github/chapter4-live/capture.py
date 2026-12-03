@@ -21,13 +21,19 @@ def adb(*args):
 def shell(*args):
     return adb("shell", *args).decode("utf-8", errors="replace")
 
-def find(resource):
-    deadline = time.monotonic() + 45
+def find(resource, seconds=45):
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         status = shell("uiautomator", "dump", "/sdcard/chapter4-window.xml")
         if "dumped" in status:
             xml = adb("exec-out", "cat", "/sdcard/chapter4-window.xml")
-            for node in ET.fromstring(xml).iter("node"):
+            nodes = list(ET.fromstring(xml).iter("node"))
+            close_error = next((node for node in nodes
+                                if node.get("resource-id") == "android:id/aerr_close"), None)
+            if close_error is not None:
+                tap(close_error)
+                continue
+            for node in nodes:
                 if node.get("resource-id") == f"{PACKAGE}:id/{resource}":
                     return node
         time.sleep(.35)
@@ -41,8 +47,8 @@ def keyboard_back():
     if re.search(r"mInputShown\s*=\s*true", shell("dumpsys", "input_method")):
         shell("input", "keyevent", "KEYCODE_BACK")
 
-def enter_email():
-    tap(find("etEmail"))
+def enter_email(field):
+    tap(field)
     time.sleep(.55)
     shell("input", "text", EMAIL)
     current = find("etEmail").get("text", "")
@@ -72,8 +78,24 @@ def capture_prompt(password):
             return True
     return False
 
+def launch():
+    # The app's splash transition uses the animation end callback to open Login.
+    shell("settings", "put", "global", "animator_duration_scale", "1.0")
+    for attempt in range(2):
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
+        shell("am", "force-stop", PACKAGE)
+        shell("am", "start", "-W", "-a", "android.intent.action.MAIN",
+              "-c", "android.intent.category.LAUNCHER", "-n", f"{PACKAGE}/.SplashActivity")
+        try:
+            return find("etEmail", seconds=25)
+        except RuntimeError:
+            if attempt == 1:
+                raise
+    raise RuntimeError("Could not start the app")
+
 def main():
-    password = os.environ.pop("HYDROSENSE_CHAPTER4_TEST_PASSWORD", "")
+    password = os.environ.pop("HYDROSENSE_CHAPTER4_TEST_PASSWORD", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9]+", password):
         raise RuntimeError("The test password must be supplied as an Actions environment secret")
     PROOF.mkdir(exist_ok=True)
@@ -84,8 +106,18 @@ def main():
     if "com.google.android.apps.messaging" in shell("pm", "list", "packages", "com.google.android.apps.messaging"):
         shell("pm", "disable-user", "--user", "0", "com.google.android.apps.messaging")
     adb("install", os.environ["HYDROSENSE_APK"])
-    shell("am", "start", "-n", f"{PACKAGE}/.SplashActivity")
-    enter_email()
+    try:
+        email_field = launch()
+    except RuntimeError:
+        (PROOF / "startup-diagnostic.png").write_bytes(adb("exec-out", "screencap", "-p"))
+        active = shell("dumpsys", "activity", "activities")
+        for line in active.splitlines():
+            if "ResumedActivity:" in line:
+                print(line.strip())
+        failure = adb("logcat", "-d", "-s", "AndroidRuntime:E").decode(errors="replace")
+        print("\n".join(failure.splitlines()[-24:]))
+        raise
+    enter_email(email_field)
     tap(find("etPassword"))
     time.sleep(.55)
     shell("input", "text", password)
