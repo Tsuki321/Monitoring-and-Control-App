@@ -1,0 +1,56 @@
+name: Chapter 4 live Firebase sign-in
+on:
+  push:
+    branches: [codex/chapter4-live-signin]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  live-sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    environment: chapter4-live-emulator
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Get the signed HydroSense APK from the release build
+        uses: actions/download-artifact@v4
+        with:
+          name: analytics-debug-and-reports
+          run-id: '45389828352'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/hydrosense-release
+      - name: Verify the APK and prepare the runner
+        shell: bash
+        run: |
+          apk="$(find "$RUNNER_TEMP/hydrosense-release" -type f -name 'app-release.apk' -print -quit)"
+          test -n "$apk"
+          echo "f530c5850aaf251d3a10ef870857372e6f2ebad64cd9ac45e86be0062d5fe853  $apk" | sha256sum -c
+          echo "HYDROSENSE_APK=$apk" >> "$GITHUB_ENV"
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if ! command -v tesseract >/dev/null; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y tesseract-ocr
+          fi
+      - name: Capture the live email verification result
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          HYDROSENSE_CHAPTER4_TEST_PASSWORD: ${{ secrets.HYDROSENSE_CHAPTER4_TEST_PASSWORD }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: python3 .github/chapter4-live/capture.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chapter4-live-signin-evidence
+          path: ${{ runner.temp }}/chapter4-live-proof/
+          retention-days: 14
+          if-no-files-found: error
