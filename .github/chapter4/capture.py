@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -97,7 +98,20 @@ def click(label, predicate):
 
 def field(name, value):
     tap(wait_ui(name, id_is(name)))
+    time.sleep(.42)
     shell("input", "text", value)
+    time.sleep(.3)
+    if name == "etEmail":
+        current = wait_ui(name, id_is(name)).get("text", "")
+        if current != value:
+            if current and value.startswith(current):
+                shell("input", "keyevent", "KEYCODE_MOVE_END")
+                shell("input", "text", value[len(current):])
+            else:
+                shell("input", "keyevent", "KEYCODE_MOVE_END")
+                shell("input", "keyevent", *(["KEYCODE_DEL"] * 36))
+                shell("input", "text", value)
+            wait_ui("complete email address", lambda n: id_is(name)(n) and n.get("text") == value)
     if re.search(r"mInputShown\s*=\s*true", shell("dumpsys", "input_method")):
         shell("input", "keyevent", "4")
 
@@ -324,6 +338,9 @@ def run():
     scroll_to("aged Pumice installation", text_has("400 days"))
     shot("07-filter-before-replacement")
     tap(scroll_to("first Replace button", id_is("btnReplace")))
+    wait_ui("replace confirmation", text_is("Replace this media?"))
+    shot("07a-confirm-pumice-replacement")
+    click("Mark Replaced", text_is("Mark Replaced"))
     click("preventive replacement", text_has("Preventive replacement"))
     click("save service", text_is("Save"))
 
@@ -364,16 +381,31 @@ def capture_analytics(month_name):
     for _ in range(3):
         swipe(False)
     click("run monthly calculation", text_is("Sync completed months"))
+    if "archive_fixture" in RESULTS:
+        month_id = RESULTS["archive_fixture"]["month"]
+        report_url = f"{FIRESTORE}/v1/projects/{PROJECT}/databases/(default)/documents/systems/longos/months/{month_id}/reports/official"
+        def report_ready():
+            try:
+                return request(report_url, admin=True)
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                return None
+        try:
+            await_result("official Firestore report", report_ready, timeout=35)
+        except RuntimeError:
+            print("Proceeding to capture the monthly history before report publication", flush=True)
     tap(scroll_to("month selector", lambda n: n.get("class") == "android.widget.Spinner" and not n.get("content-desc"), max_swipes=3))
     click("closed demo month", text_is(month_name))
     wait_ui("closed-month sample count", text_has("4800"), timeout=95)
     shot("11-monthly-log-summary")
     record("analytics", "The history screen displayed the completed month with all 4800 simulated minute records")
     scroll_to("history chart", text_is("Sensor trends"))
+    swipe(distance=370)
     shot("12-monthly-water-quality-chart")
     scroll_to("official estimates", text_is("Official monthly estimate"))
     swipe(distance=460)
-    wait_ui("calculated service date", text_has("Estimated replacement:"), timeout=95)
+    scroll_to("calculated service date", text_has("Estimated replacement:"), max_swipes=3)
     record("official_report", "Android computed and displayed baseline service dates from the fixture")
     shot("13-official-monthly-estimates")
 

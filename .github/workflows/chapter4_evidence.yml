@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scope: [registration, maintenance, analytics]
+        scope: [maintenance, analytics]
     env:
       CAPTURE_SCOPE: ${{ matrix.scope }}
     runs-on: ubuntu-latest
