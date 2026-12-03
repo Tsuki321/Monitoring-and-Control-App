@@ -188,15 +188,6 @@ def verification_code():
     data = request(f"{AUTH}/emulator/v1/projects/{PROJECT}/oobCodes")
     return next((item["oobCode"] for item in data["oobCodes"] if item["email"] == EMAIL), None)
 
-def permission_and_tour():
-    for _ in range(5):
-        nodes = ui()
-        dismiss = find(lambda n: n.get("text", "").lower() in
-                       ("not now", "maybe later", "later", "skip tour", "skip"), nodes)
-        if dismiss is None:
-            return
-        tap(dismiss)
-
 def now_ms():
     return int(time.time() * 1000)
 
@@ -355,7 +346,7 @@ def run():
     scroll_to("prediction model card", text_is("Prediction Model"))
     swipe(distance=535)
     nodes = ui()
-    if find(id_is("btnResetHistory"), nodes) or not find(text_has("qualifying field records"), nodes):
+    if find(id_is("btnResetHistory"), nodes) is not None or find(text_has("qualifying field records"), nodes) is None:
         raise RuntimeError("Expected the diagnostic rows and a hidden global reset")
     shot("09-ridge-model-diagnostics")
     record("filter_maintenance", {"stage": "pumice", "before_age_days": 400, "after_age_days": 0,
