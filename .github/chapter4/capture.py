@@ -195,6 +195,7 @@ def run():
     shell("am", "start", "-n", f"{APP}/.SplashActivity")
 
     click("register link", id_is("tvGoToRegister"))
+    print("Registration screen opened", flush=True)
     field("etUsername", "Chapter4Operator")
     field("etEmail", EMAIL)
     field("etPassword", PASSWORD)
@@ -205,7 +206,7 @@ def run():
     click("consent acceptance", text_is("I Agree"))
     code = await_result("Firebase-generated verification code", verification_code)
     record("registration", "Firebase Auth emulator created the account and generated the verification email action")
-    await_result("registration returned to Login", lambda: find(id_is("btnLogin"), ui()))
+    wait_ui("registration returned to Login", id_is("btnLogin"))
     shot("02-registration-return-to-login")
 
     def credentials():
@@ -214,14 +215,14 @@ def run():
         click("email sign-in", id_is("btnLogin"))
 
     credentials()
-    wait_ui("unverified email message", text_has("Please verify your email"))
+    wait_ui("unverified email message", text_has("Please verify your email"), timeout=12)
     shot("03-unverified-email-denied")
     record("before_verification", "App showed the verification requirement and kept the test user on sign-in")
     verified = request(f"{AUTH}/identitytoolkit.googleapis.com/v1/accounts:update?key=fake-api-key-for-local-testing",
                        "POST", {"oobCode": code})
     if verified.get("email") != EMAIL:
         raise RuntimeError("Firebase Auth verified a different account")
-    credentials()
+    click("email sign-in after verification", id_is("btnLogin"))
     wait_ui("dashboard after verified sign-in", lambda n: n.get("text") == "Dashboard" or id_is("dashboardFragment")(n))
     time.sleep(0.6)
     permission_and_tour()
