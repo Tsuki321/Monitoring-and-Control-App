@@ -63,7 +63,12 @@ def ui():
     if "dumped" not in output:
         return []
     xml = adb("exec-out", "cat", "/sdcard/ui.xml")
-    return list(ET.fromstring(xml).iter("node"))
+    nodes = list(ET.fromstring(xml).iter("node"))
+    close = next((n for n in nodes if n.get("resource-id") == "android:id/aerr_close"), None)
+    if close is not None:
+        tap(close)
+        return []
+    return nodes
 
 def id_is(name):
     return lambda node: node.get("resource-id") == f"{APP}:id/{name}"
@@ -206,6 +211,8 @@ def run():
     shell("wm", "density", "360")
     shell("settings", "put", "system", "font_scale", "1.0")
     shell("cmd", "uimode", "night", "no")
+    if "com.google.android.apps.messaging" in shell("pm", "list", "packages", "com.google.android.apps.messaging"):
+        shell("pm", "disable-user", "--user", "0", "com.google.android.apps.messaging")
     adb("install", "-r", str(APK))
     db("status", "PUT", {"pumpA": 0, "pumpB": 0})
     db("control", "PUT", {"pumpA": 0, "pumpB": 0, "auto": 0})
@@ -244,15 +251,24 @@ def run():
         if consent is not None:
             tap(consent)
             click("accept terms", text_is("I Agree"))
-    wait_ui("dashboard after verified sign-in", lambda n: n.get("text") == "Dashboard" or id_is("dashboardFragment")(n))
-    time.sleep(0.6)
-    for _ in range(3):
-        consent = find(text_has("I am at least 18 years old"), ui())
+    def dashboard_ready():
+        nodes = ui()
+        consent = find(text_has("I am at least 18 years old"), nodes)
         if consent is not None:
-            tap(consent)
+            if consent.get("checked") != "true":
+                tap(consent)
             click("accept terms", text_is("I Agree"))
-        permission_and_tour()
-    wait_ui("controls available to the signed-in operator", id_is("controlFragment"))
+            return False
+        dismiss = find(lambda node: node.get("text", "").casefold() in {"not now", "skip tour"}, nodes)
+        if dismiss is not None:
+            tap(dismiss)
+            return False
+        return find(id_is("dashboardFragment"), nodes) is not None
+
+    await_result("Dashboard with dialogs dismissed", dashboard_ready, timeout=95)
+    time.sleep(0.7)
+    await_result("Dashboard ready for navigation", dashboard_ready, timeout=55)
+    record("dashboard", "A verified Firebase operator opened the app Dashboard")
     if SCOPE in ("all", "registration"):
         shot("04-verified-dashboard")
         click("Control", id_is("controlFragment"))
@@ -352,6 +368,7 @@ def capture_analytics(month_name):
     click("closed demo month", text_is(month_name))
     wait_ui("closed-month sample count", text_has("4800"), timeout=95)
     shot("11-monthly-log-summary")
+    record("analytics", "The history screen displayed the completed month with all 4800 simulated minute records")
     scroll_to("history chart", text_is("Sensor trends"))
     shot("12-monthly-water-quality-chart")
     scroll_to("official estimates", text_is("Official monthly estimate"))
@@ -359,7 +376,6 @@ def capture_analytics(month_name):
     wait_ui("calculated service date", text_has("Estimated replacement:"), timeout=95)
     record("official_report", "Android computed and displayed baseline service dates from the fixture")
     shot("13-official-monthly-estimates")
-    record("analytics", "The history screen displayed the completed month with all 4800 simulated minute records")
 
 if __name__ == "__main__":
     try:
