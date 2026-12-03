@@ -89,7 +89,9 @@ def click(label, predicate):
     tap(wait_ui(label, predicate))
 
 def field(name, value):
-    click(name, id_is(name))
+    tap(wait_ui(name, id_is(name)))
+    shell("input", "keyevent", "KEYCODE_MOVE_END")
+    shell("input", "keyevent", *(["KEYCODE_DEL"] * 48))
     shell("input", "text", value)
     if re.search(r"mInputShown\s*=\s*true", shell("dumpsys", "input_method")):
         shell("input", "keyevent", "4")
@@ -185,7 +187,6 @@ def run():
     shell("settings", "put", "system", "font_scale", "1.0")
     shell("cmd", "uimode", "night", "no")
     adb("install", "-r", str(APK))
-    month_name = archive()
     db("status", "PUT", {"pumpA": 0, "pumpB": 0})
     db("control", "PUT", {"pumpA": 0, "pumpB": 0, "auto": 0})
     sensors = {"ph": 7.3, "tds": 250, "turbidity": 8.5, "tankLevel": 64,
@@ -197,6 +198,7 @@ def run():
     field("etUsername", "Chapter4Operator")
     field("etEmail", EMAIL)
     field("etPassword", PASSWORD)
+    time.sleep(1.8)
     shot("01-registration-form")
     click("register submit", id_is("btnRegister"))
     click("registration consent", text_has("I am at least 18 years old"))
@@ -226,7 +228,7 @@ def run():
     wait_ui("locked controls available to the signed-in operator", id_is("controlFragment"))
     shot("04-verified-dashboard")
     click("Control", id_is("controlFragment"))
-    wait_ui("Pump A control", text_is("Pump A"))
+    wait_ui("Pump A control", text_is("Intake Pump"))
     shot("05-authorized-control")
     click("Home", id_is("dashboardFragment"))
     record("after_verification", "Verified test account opened Dashboard and the Control screen")
@@ -298,10 +300,12 @@ def run():
     shot("10-history-retained-after-replacement")
     record("history_preserved", "The new maintenance record and the earlier alert were still visible together")
 
+    month_name = archive()
     click("reset the History scroll position via Home", id_is("dashboardFragment"))
     click("history again", id_is("historyFragment"))
     for _ in range(3):
         swipe(False)
+    click("run monthly calculation", text_is("Sync completed months"))
     tap(scroll_to("month selector", lambda n: n.get("class") == "android.widget.Spinner" and not n.get("content-desc"), max_swipes=3))
     click("closed demo month", text_is(month_name))
     wait_ui("closed-month sample count", text_has("4800"), timeout=95)
@@ -310,7 +314,8 @@ def run():
     shot("12-monthly-water-quality-chart")
     scroll_to("official estimates", text_is("Official monthly estimate"))
     swipe(distance=460)
-    wait_ui("calculated service date", text_has("Estimated replacement:"), timeout=75)
+    wait_ui("calculated service date", text_has("Estimated replacement:"), timeout=95)
+    record("official_report", "Android computed and displayed baseline service dates from the fixture")
     shot("13-official-monthly-estimates")
     record("analytics", "The history screen displayed the completed month with all 4800 simulated minute records")
 
