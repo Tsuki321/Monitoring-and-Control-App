@@ -1,0 +1,326 @@
+"""Exercise the UI with disposable Auth accounts and simulated telemetry."""
+import calendar
+import json
+import math
+import re
+import subprocess
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+APP = "com.watermonitor.app"
+APK = Path("Monitoring, Dashboard, and Control/WaterMonitor/app/build/outputs/apk/debug/app-debug.apk")
+OUT = Path("chapter4-evidence")
+OUT.mkdir(exist_ok=True)
+PROJECT = "demo-hydrosense"
+EMAIL = "chapter4@example.test"
+PASSWORD = "EmulatorDemo456"
+AUTH = "http://127.0.0.1:9099"
+RTDB = "http://127.0.0.1:9000"
+FIRESTORE = "http://127.0.0.1:8080"
+RESULTS = {}
+
+def record(key, result):
+    RESULTS[key] = result
+    (OUT / "results.json").write_text(json.dumps(RESULTS, indent=2), encoding="utf-8")
+    print(f"{key}: {result}", flush=True)
+
+def request(url, method="GET", body=None, admin=False):
+    if not url.startswith((AUTH + "/", RTDB + "/", FIRESTORE + "/")):
+        raise ValueError("Expected a local Firebase emulator URL")
+    headers = {"Content-Type": "application/json"}
+    if admin:
+        headers["Authorization"] = "Bearer owner"
+    data = None if body is None else json.dumps(body).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data, headers, method=method), timeout=25) as response:
+        return json.load(response)
+
+def db(path, method="GET", body=None):
+    return request(f"{RTDB}/{path}.json?ns={PROJECT}-default-rtdb", method, body, admin=True)
+
+def adb(*args, timeout=30):
+    return subprocess.check_output(["adb", *args], timeout=timeout)
+
+def shell(*args):
+    return adb("shell", *args).decode(errors="replace")
+
+def await_result(label, action, timeout=50):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = action()
+        if result:
+            return result
+        time.sleep(0.65)
+    raise RuntimeError(f"Timed out waiting for {label}")
+
+def ui():
+    output = shell("uiautomator", "dump", "/sdcard/ui.xml")
+    if "dumped" not in output:
+        return []
+    xml = adb("exec-out", "cat", "/sdcard/ui.xml")
+    return list(ET.fromstring(xml).iter("node"))
+
+def id_is(name):
+    return lambda node: node.get("resource-id") == f"{APP}:id/{name}"
+
+def text_is(value):
+    return lambda node: node.get("text", "").casefold() == value.casefold()
+
+def text_has(value):
+    return lambda node: value in node.get("text", "")
+
+def description(value):
+    return lambda node: node.get("content-desc") == value
+
+def find(predicate, nodes):
+    return next((n for n in nodes if predicate(n) and n.get("bounds") != "[0,0][0,0]"), None)
+
+def wait_ui(label, predicate, timeout=36):
+    return await_result(label, lambda: [n for n in ui() if predicate(n)], timeout)[0]
+
+def tap(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+    shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+
+def click(label, predicate):
+    tap(wait_ui(label, predicate))
+
+def field(name, value):
+    click(name, id_is(name))
+    shell("input", "text", value)
+    if re.search(r"mInputShown\s*=\s*true", shell("dumpsys", "input_method")):
+        shell("input", "keyevent", "4")
+
+def shot(name):
+    png = adb("exec-out", "screencap", "-p")
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("ADB did not return a PNG")
+    (OUT / f"{name}.png").write_bytes(png)
+
+def swipe(down=True, distance=1120):
+    start, end = (1710, 1710 - distance) if down else (1710 - distance, 1710)
+    shell("input", "swipe", "530", str(start), "530", str(end), "580")
+    time.sleep(0.28)
+
+def scroll_to(label, predicate, max_swipes=12):
+    for i in range(max_swipes + 1):
+        node = find(predicate, ui())
+        if node is not None:
+            return node
+        if i < max_swipes:
+            swipe()
+    raise RuntimeError(f"Could not scroll to {label}")
+
+def fixture_value(value):
+    if isinstance(value, (dict, list)):
+        raise TypeError("Fixture document fields must be scalar")
+    if isinstance(value, int):
+        return {"integerValue": str(value)}
+    return {"stringValue": value}
+
+def archive():
+    manila = ZoneInfo("Asia/Manila")
+    now = datetime.now(manila)
+    cutoff = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    # The demo must have at least a full day after the selected month closes.
+    if now - cutoff < timedelta(days=1):
+        cutoff = (cutoff - timedelta(days=1)).replace(day=1)
+    start = (cutoff - timedelta(days=1)).replace(day=1)
+    month = start.strftime("%Y-%m")
+    cutoff_ms = int(cutoff.timestamp() * 1000)
+    installed = int((start - timedelta(days=3)).timestamp() * 1000)
+    stages = {key: {"installedAt": installed, "revision": 0, "usage": .2, "hours": 75}
+              for key in ("pumice", "pebbles", "lava_rock", "carbon", "multilayer_foam")}
+    count = 4800
+    records = []
+    for i in range(count):
+        timestamp = cutoff_ms - (count - i + 9) * 60_000
+        wave = math.sin(i / 65)
+        sensors = {"ph": round(7.3 + 0.22 * wave, 2), "tds": 250 + round(30 * wave),
+                   "turbidity": round(10 + 2 * wave, 2), "tankLevel": 64 + round(9 * wave),
+                   "tankDistanceMm": 140 + round(20 * wave), "runtimeA": i * 9, "runtimeB": i * 15,
+                   "tankWarning": 0, "rainDetected": 0}
+        payload = {"sample": {"id": f"fixture-{i}", "time": timestamp, "sensors": sensors}, "stages": stages}
+        records.append({"id": f"sample-fixture-{i}", "month": month, "kind": "sample",
+                        "time": timestamp, "payload": json.dumps(payload, separators=(",", ":")), "uploaded": True})
+    database = f"projects/{PROJECT}/databases/(default)/documents"
+    path = f"{database}/systems/longos/months/{month}"
+    month_info = {"month": month, "monthEnd": cutoff_ms, "uploadRevision": count // 100, "lastBatch": "fixture-47"}
+
+    def write(path, fields):
+        return {"update": {"name": path, "fields": {k: fixture_value(v) for k, v in fields.items()}}}
+
+    writes = [write(path, month_info)]
+    for i in range(0, count, 100):
+        fields = {"month": month, "monthEnd": cutoff_ms, "owner": "ci-fixture", "schemaVersion": 1,
+                  "count": 100, "rows": json.dumps(records[i:i+100], separators=(",", ":"))}
+        writes.append(write(f"{path}/uploads/fixture-{i//100}", fields))
+    request(f"{FIRESTORE}/v1/{database}:commit", "POST", {"writes": writes}, admin=True)
+    name = f"{calendar.month_name[start.month]} {start.year}"
+    record("archive_fixture", {"month": month, "simulated_samples": count})
+    return name
+
+def verification_code():
+    data = request(f"{AUTH}/emulator/v1/projects/{PROJECT}/oobCodes")
+    return next((item["oobCode"] for item in data["oobCodes"] if item["email"] == EMAIL), None)
+
+def permission_and_tour():
+    for _ in range(5):
+        nodes = ui()
+        dismiss = find(lambda n: n.get("text", "").lower() in
+                       ("not now", "maybe later", "later", "skip tour", "skip"), nodes)
+        if dismiss is None:
+            return
+        tap(dismiss)
+
+def now_ms():
+    return int(time.time() * 1000)
+
+def run():
+    shell("wm", "size", "1080x2160")
+    shell("wm", "density", "360")
+    shell("settings", "put", "system", "font_scale", "1.0")
+    shell("cmd", "uimode", "night", "no")
+    adb("install", "-r", str(APK))
+    month_name = archive()
+    db("status", "PUT", {"pumpA": 0, "pumpB": 0})
+    db("control", "PUT", {"pumpA": 0, "pumpB": 0, "auto": 0})
+    sensors = {"ph": 7.3, "tds": 250, "turbidity": 8.5, "tankLevel": 64,
+               "tankDistanceMm": 160, "tankWarning": 0, "rainDetected": 0, "runtimeA": 1800, "runtimeB": 7200}
+    db("sensors", "PUT", sensors)
+    shell("am", "start", "-n", f"{APP}/.SplashActivity")
+
+    click("register link", id_is("tvGoToRegister"))
+    field("etUsername", "Chapter4Operator")
+    field("etEmail", EMAIL)
+    field("etPassword", PASSWORD)
+    shot("01-registration-form")
+    click("register submit", id_is("btnRegister"))
+    click("registration consent", text_has("I am at least 18 years old"))
+    click("consent acceptance", text_is("I Agree"))
+    code = await_result("Firebase-generated verification code", verification_code)
+    record("registration", "Firebase Auth emulator created the account and generated the verification email action")
+    await_result("registration returned to Login", lambda: find(id_is("btnLogin"), ui()))
+    shot("02-registration-return-to-login")
+
+    def credentials():
+        field("etEmail", EMAIL)
+        field("etPassword", PASSWORD)
+        click("email sign-in", id_is("btnLogin"))
+
+    credentials()
+    wait_ui("unverified email message", text_has("Please verify your email"))
+    shot("03-unverified-email-denied")
+    record("before_verification", "App showed the verification requirement and kept the test user on sign-in")
+    verified = request(f"{AUTH}/identitytoolkit.googleapis.com/v1/accounts:update?key=fake-api-key-for-local-testing",
+                       "POST", {"oobCode": code})
+    if verified.get("email") != EMAIL:
+        raise RuntimeError("Firebase Auth verified a different account")
+    credentials()
+    wait_ui("dashboard after verified sign-in", lambda n: n.get("text") == "Dashboard" or id_is("dashboardFragment")(n))
+    time.sleep(0.6)
+    permission_and_tour()
+    wait_ui("locked controls available to the signed-in operator", id_is("controlFragment"))
+    shot("04-verified-dashboard")
+    click("Control", id_is("controlFragment"))
+    wait_ui("Pump A control", text_is("Pump A"))
+    shot("05-authorized-control")
+    click("Home", id_is("dashboardFragment"))
+    record("after_verification", "Verified test account opened Dashboard and the Control screen")
+
+    def initial_state():
+        current = db("systems/longos/current")
+        if not current or not current.get("sample"):
+            sensors["ph"] = round(sensors["ph"] + .01, 2)
+            db("sensors", "PUT", sensors)
+            return None
+        return current
+
+    await_result("app recorder commissioning", initial_state)
+    for leak, warning in ((1, 0), (0, 1), (0, 0)):
+        db("sensors", "PATCH", {"rainDetected": leak, "tankWarning": warning})
+
+        def alert_matches():
+            alert = (db("systems/longos/current") or {}).get("alert", {})
+            return alert.get("rainDetected") == leak and alert.get("tankWarning") == warning
+
+        await_result(f"alert transition {leak}/{warning}", alert_matches)
+        time.sleep(1)
+
+    click("current month history", id_is("historyFragment"))
+    spinner = scroll_to("event filter", description("Event type"))
+    tap(spinner)
+    click("Alerts filter", text_is("Alerts"))
+    wait_ui("logged leak", text_has("Leak: 1"))
+    wait_ui("logged tank warning", text_has("Tank warning: 1"))
+    shot("06-alert-history")
+    record("alerts", "Three simulated leak/tank state changes reached the app recorder and appeared in the alert timeline")
+
+    click("return home", id_is("dashboardFragment"))
+    tap(scroll_to("Filter Health card", id_is("cardFilterHealth")))
+    wait_ui("Filter wear screen", id_is("tvOverallCondition"))
+    before = db("systems/longos/current")["stages"]["pumice"]
+    db("systems/longos/current/stages/pumice", "PATCH", {
+        "installedAt": now_ms() - 400 * 86_400_000, "serviceAt": now_ms() - 400 * 86_400_000,
+        "usage": 0.30, "hours": 260})
+    wait_ui("aged Pumice installation", text_has("400 days"))
+    shot("07-filter-before-replacement")
+    tap(scroll_to("first Replace button", id_is("btnReplace")))
+    click("preventive replacement", text_has("Preventive replacement"))
+    click("save service", text_is("Save"))
+
+    def service_committed():
+        state = db("systems/longos/current")
+        pumice = state["stages"]["pumice"]
+        return pumice if pumice["revision"] == before["revision"] + 1 and pumice["usage"] == 0 else None
+
+    after = await_result("replacement transaction", service_committed)
+    wait_ui("new Pumice installation", text_has("Replaced today"))
+    shot("08-filter-after-replacement")
+    scroll_to("prediction model card", text_is("Prediction Model"))
+    swipe(distance=535)
+    nodes = ui()
+    if find(id_is("btnResetHistory"), nodes) or not find(text_has("qualifying field records"), nodes):
+        raise RuntimeError("Expected the diagnostic rows and a hidden global reset")
+    shot("09-ridge-model-diagnostics")
+    record("filter_maintenance", {"stage": "pumice", "before_age_days": 400, "after_age_days": 0,
+                                   "after_usage": after["usage"], "after_revision": after["revision"],
+                                   "global_reset_visible": False})
+
+    click("return from filters", id_is("btnSettings"))
+    click("post-maintenance history", id_is("historyFragment"))
+    scroll_to("event timeline after replacement", text_is("Event timeline"))
+    wait_ui("recorded replacement", text_has("pumice"))
+    wait_ui("earlier alert still visible", text_has("Leak: 1"))
+    shot("10-history-retained-after-replacement")
+    record("history_preserved", "The new maintenance record and the earlier alert were still visible together")
+
+    click("reset the History scroll position via Home", id_is("dashboardFragment"))
+    click("history again", id_is("historyFragment"))
+    for _ in range(3):
+        swipe(False)
+    tap(scroll_to("month selector", lambda n: n.get("class") == "android.widget.Spinner" and not n.get("content-desc"), max_swipes=3))
+    click("closed demo month", text_is(month_name))
+    wait_ui("closed-month sample count", text_has("4800"), timeout=95)
+    shot("11-monthly-log-summary")
+    scroll_to("history chart", text_is("Sensor trends"))
+    shot("12-monthly-water-quality-chart")
+    scroll_to("official estimates", text_is("Official monthly estimate"))
+    swipe(distance=460)
+    wait_ui("calculated service date", text_has("Estimated replacement:"), timeout=75)
+    shot("13-official-monthly-estimates")
+    record("analytics", "The history screen displayed the completed month with all 4800 simulated minute records")
+
+if __name__ == "__main__":
+    try:
+        run()
+    except Exception:
+        shot("debug-last-screen")
+        (OUT / "debug-ui.txt").write_text(
+            "\n".join(f"{n.get('resource-id')} {n.get('text')[:250]} {n.get('content-desc')}" for n in ui()),
+            encoding="utf-8")
+        (OUT / "debug-logcat.txt").write_bytes(adb("logcat", "-d", "-t", "3000"))
+        raise
