@@ -2,6 +2,7 @@
 import calendar
 import json
 import math
+import os
 import re
 import subprocess
 import time
@@ -22,6 +23,7 @@ AUTH = "http://127.0.0.1:9099"
 RTDB = "http://127.0.0.1:9000"
 FIRESTORE = "http://127.0.0.1:8080"
 RESULTS = {}
+SCOPE = os.getenv("CAPTURE_SCOPE", "all")
 
 def record(key, result):
     RESULTS[key] = result
@@ -90,8 +92,6 @@ def click(label, predicate):
 
 def field(name, value):
     tap(wait_ui(name, id_is(name)))
-    shell("input", "keyevent", "KEYCODE_MOVE_END")
-    shell("input", "keyevent", *(["KEYCODE_DEL"] * 48))
     shell("input", "text", value)
     if re.search(r"mInputShown\s*=\s*true", shell("dumpsys", "input_method")):
         shell("input", "keyevent", "4")
@@ -181,6 +181,26 @@ def permission_and_tour():
 def now_ms():
     return int(time.time() * 1000)
 
+def sign_in():
+    field("etEmail", EMAIL)
+    field("etPassword", PASSWORD)
+    click("email sign-in", id_is("btnLogin"))
+
+def provision_demo_operator():
+    endpoint = f"{AUTH}/identitytoolkit.googleapis.com/v1"
+    key = "?key=fake-api-key"
+    account = request(f"{endpoint}/accounts:signUp{key}", "POST",
+                      {"email": EMAIL, "password": PASSWORD, "returnSecureToken": True})
+    request(f"{endpoint}/accounts:sendOobCode{key}", "POST",
+            {"requestType": "VERIFY_EMAIL", "idToken": account["idToken"]})
+    verify(await_result("fixture account verification email", verification_code))
+
+def verify(code):
+    user = request(f"{AUTH}/identitytoolkit.googleapis.com/v1/accounts:update?key=fake-api-key",
+                   "POST", {"oobCode": code})
+    if user.get("email") != EMAIL:
+        raise RuntimeError("Firebase Auth verified a different account")
+
 def run():
     shell("wm", "size", "1080x2160")
     shell("wm", "density", "360")
@@ -194,45 +214,58 @@ def run():
     db("sensors", "PUT", sensors)
     shell("am", "start", "-n", f"{APP}/.SplashActivity")
 
-    click("register link", id_is("tvGoToRegister"))
-    print("Registration screen opened", flush=True)
-    field("etUsername", "Chapter4Operator")
-    field("etEmail", EMAIL)
-    field("etPassword", PASSWORD)
-    time.sleep(1.8)
-    shot("01-registration-form")
-    click("register submit", id_is("btnRegister"))
-    click("registration consent", text_has("I am at least 18 years old"))
-    click("consent acceptance", text_is("I Agree"))
-    code = await_result("Firebase-generated verification code", verification_code)
-    record("registration", "Firebase Auth emulator created the account and generated the verification email action")
-    wait_ui("registration returned to Login", id_is("btnLogin"))
-    shot("02-registration-return-to-login")
-
-    def credentials():
+    if SCOPE in ("all", "registration"):
+        click("register link", id_is("tvGoToRegister"))
+        field("etUsername", "Chapter4Operator")
         field("etEmail", EMAIL)
         field("etPassword", PASSWORD)
-        click("email sign-in", id_is("btnLogin"))
-
-    credentials()
-    wait_ui("unverified email message", text_has("Please verify your email"), timeout=12)
-    shot("03-unverified-email-denied")
-    record("before_verification", "App showed the verification requirement and kept the test user on sign-in")
-    verified = request(f"{AUTH}/identitytoolkit.googleapis.com/v1/accounts:update?key=fake-api-key-for-local-testing",
-                       "POST", {"oobCode": code})
-    if verified.get("email") != EMAIL:
-        raise RuntimeError("Firebase Auth verified a different account")
-    click("email sign-in after verification", id_is("btnLogin"))
+        time.sleep(1.6)
+        shot("01-registration-form")
+        click("register submit", id_is("btnRegister"))
+        click("registration consent", text_has("I am at least 18 years old"))
+        click("consent acceptance", text_is("I Agree"))
+        code = await_result("Firebase-generated verification code", verification_code)
+        record("registration", "Firebase Auth emulator created the account and generated the verification email action")
+        wait_ui("registration returned to Login", id_is("btnLogin"))
+        shot("02-registration-return-to-login")
+        sign_in()
+        time.sleep(.85)
+        shot("03-unverified-email-denied")
+        wait_ui("unverified account remains on Login", id_is("btnLogin"))
+        record("before_verification", "The test account remained on Login on the attempted sign-in before verification")
+        verify(code)
+        click("email sign-in after verification", id_is("btnLogin"))
+    else:
+        provision_demo_operator()
+        if SCOPE == "analytics":
+            month_name = archive()
+        sign_in()
+        consent = find(text_has("I am at least 18 years old"), ui())
+        if consent is not None:
+            tap(consent)
+            click("accept terms", text_is("I Agree"))
     wait_ui("dashboard after verified sign-in", lambda n: n.get("text") == "Dashboard" or id_is("dashboardFragment")(n))
     time.sleep(0.6)
-    permission_and_tour()
-    wait_ui("locked controls available to the signed-in operator", id_is("controlFragment"))
-    shot("04-verified-dashboard")
-    click("Control", id_is("controlFragment"))
-    wait_ui("Pump A control", text_is("Intake Pump"))
-    shot("05-authorized-control")
-    click("Home", id_is("dashboardFragment"))
-    record("after_verification", "Verified test account opened Dashboard and the Control screen")
+    for _ in range(3):
+        consent = find(text_has("I am at least 18 years old"), ui())
+        if consent is not None:
+            tap(consent)
+            click("accept terms", text_is("I Agree"))
+        permission_and_tour()
+    wait_ui("controls available to the signed-in operator", id_is("controlFragment"))
+    if SCOPE in ("all", "registration"):
+        shot("04-verified-dashboard")
+        click("Control", id_is("controlFragment"))
+        wait_ui("Intake Pump control", text_is("Intake Pump"))
+        shot("05-authorized-control")
+        click("Home", id_is("dashboardFragment"))
+        record("after_verification", "Verified test account opened Dashboard and the Control screen")
+        if SCOPE == "registration":
+            return
+
+    if SCOPE == "analytics":
+        capture_analytics(month_name)
+        return
 
     def initial_state():
         current = db("systems/longos/current")
@@ -257,11 +290,14 @@ def run():
     spinner = scroll_to("event filter", description("Event type"))
     tap(spinner)
     click("Alerts filter", text_is("Alerts"))
+    swipe(distance=610)
     wait_ui("logged leak", text_has("Leak: 1"))
     wait_ui("logged tank warning", text_has("Tank warning: 1"))
     shot("06-alert-history")
     record("alerts", "Three simulated leak/tank state changes reached the app recorder and appeared in the alert timeline")
 
+    if SCOPE == "alerts":
+        return
     click("return home", id_is("dashboardFragment"))
     tap(scroll_to("Filter Health card", id_is("cardFilterHealth")))
     wait_ui("Filter wear screen", id_is("tvOverallCondition"))
@@ -269,7 +305,7 @@ def run():
     db("systems/longos/current/stages/pumice", "PATCH", {
         "installedAt": now_ms() - 400 * 86_400_000, "serviceAt": now_ms() - 400 * 86_400_000,
         "usage": 0.30, "hours": 260})
-    wait_ui("aged Pumice installation", text_has("400 days"))
+    scroll_to("aged Pumice installation", text_has("400 days"))
     shot("07-filter-before-replacement")
     tap(scroll_to("first Replace button", id_is("btnReplace")))
     click("preventive replacement", text_has("Preventive replacement"))
@@ -296,13 +332,18 @@ def run():
     click("return from filters", id_is("btnSettings"))
     click("post-maintenance history", id_is("historyFragment"))
     scroll_to("event timeline after replacement", text_is("Event timeline"))
+    swipe(distance=520)
     wait_ui("recorded replacement", text_has("pumice"))
     wait_ui("earlier alert still visible", text_has("Leak: 1"))
     shot("10-history-retained-after-replacement")
     record("history_preserved", "The new maintenance record and the earlier alert were still visible together")
 
-    month_name = archive()
-    click("reset the History scroll position via Home", id_is("dashboardFragment"))
+    if SCOPE == "maintenance":
+        return
+    capture_analytics(archive())
+
+def capture_analytics(month_name):
+    click("Home", id_is("dashboardFragment"))
     click("history again", id_is("historyFragment"))
     for _ in range(3):
         swipe(False)

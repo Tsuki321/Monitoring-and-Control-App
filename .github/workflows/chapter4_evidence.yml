@@ -7,6 +7,12 @@ permissions:
   contents: read
 jobs:
   emulator:
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [registration, maintenance, analytics]
+    env:
+      CAPTURE_SCOPE: ${{ matrix.scope }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -41,7 +47,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: chapter4-emulator-evidence
+          name: chapter4-emulator-${{ matrix.scope }}
           path: |
             chapter4-evidence/
             backend/*debug.log
