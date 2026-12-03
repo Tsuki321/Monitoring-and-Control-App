@@ -22,9 +22,13 @@ jobs:
           run-id: '45389828352'
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/hydrosense-release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Verify the APK and prepare the runner
         shell: bash
         run: |
+          python3 -m pip install --quiet Pillow
           apk="$(find "$RUNNER_TEMP/hydrosense-release" -type f -name 'app-release.apk' -print -quit)"
           test -n "$apk"
           echo "f530c5850aaf251d3a10ef870857372e6f2ebad64cd9ac45e86be0062d5fe853  $apk" | sha256sum -c
